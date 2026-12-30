@@ -115,6 +115,7 @@ void main() {
       if (message != null) logs.add(message);
     };
     messenger.setMockMethodCallHandler(events, (_) async => null);
+    messenger.setMockMethodCallHandler(methods, (_) async => null);
     nativePlayer = NativeDrmPlayer();
   });
 

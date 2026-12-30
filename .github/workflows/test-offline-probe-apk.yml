@@ -82,6 +82,7 @@ jobs:
             lib/ui/widgets/track_options_sheet.dart \
             lib/ui/widgets/track_menu.dart \
             lib/ui/screens/settings/sections/about_section.dart \
+            lib/ui/screens/settings/widgets/shortcuts_dialog.dart \
             test/offline_license_probe_test.dart
 
       - name: Run relevant Flutter unit & widget tests

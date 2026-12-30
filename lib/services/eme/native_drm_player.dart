@@ -129,8 +129,8 @@ class NativeDrmPlayer {
       'releaseOfflineLicense',
       {
         'keySetIdBase64': keySetIdBase64,
-        if (licenseUrl != null) 'licenseUrl': licenseUrl,
-        if (provisionUrl != null) 'provisionUrl': provisionUrl,
+        'licenseUrl': ?licenseUrl,
+        'provisionUrl': ?provisionUrl,
       },
     );
     return NativeOfflineLicenseReleaseResult.fromMap(raw ?? const {});

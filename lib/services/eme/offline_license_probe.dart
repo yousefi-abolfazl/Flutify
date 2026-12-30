@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 
 import '../../models/track.dart';
+import '../audio/audio_engine.dart';
 import '../protocol/track_audio_loader.dart';
 import 'eme_player.dart';
 import 'license_client.dart';
@@ -205,20 +206,14 @@ class OfflineLicenseProbe {
   bool _unexpectedNetworkLicenseAttempt = false;
 
   OfflineLicenseProbe({
-    required Future<LoadedAudio> Function(String trackId) loadEmeTrack,
-    required EmePlayer emePlayer,
-    required NativeDrmPlayer nativeDrmPlayer,
-    required Future<Uint8List> Function(Uint8List request) licensePoster,
-    required Future<Uint8List> Function() certFetcher,
-    required Future<void> Function() stopMainPlayback,
-    required Directory probeDirectory,
-  }) : _loadEmeTrack = loadEmeTrack,
-       _emePlayer = emePlayer,
-       _nativeDrmPlayer = nativeDrmPlayer,
-       _licensePoster = licensePoster,
-       _certFetcher = certFetcher,
-       _stopMainPlayback = stopMainPlayback,
-       _probeDirectory = probeDirectory;
+    required this._loadEmeTrack,
+    required this._emePlayer,
+    required this._nativeDrmPlayer,
+    required this._licensePoster,
+    required this._certFetcher,
+    required this._stopMainPlayback,
+    required this._probeDirectory,
+  });
 
   File get _stateFile => File(p.join(_probeDirectory.path, 'probe_state.json'));
   File get _m4aFile => File(p.join(_probeDirectory.path, 'probe.m4a'));

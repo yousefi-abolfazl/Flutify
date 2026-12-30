@@ -38,6 +38,7 @@ import '../services/eme/eme_player.dart';
 import '../services/eme/license_client.dart';
 import '../services/eme/native_drm_audio_engine.dart';
 import '../services/eme/native_drm_player.dart';
+import '../services/eme/offline_license_probe.dart';
 import '../services/eme/unsupported_drm_audio_engine.dart';
 import '../services/immersive/immersive_glass.dart';
 import '../services/lyric_bridge/lyric_bridge_channel.dart';
@@ -273,14 +274,16 @@ Future<Widget> initializeFlutifyApp(
   }
 
   final AudioEngine drmEngine;
+  NativeDrmPlayer? nativeDrmPlayer;
   if (FlutifyPlatform.isOhos) {
     // HarmonyOS DRM audio decryption is intentionally omitted; local/non-DRM
     // playback still routes through AudioPlayerService (just_audio).
     drmEngine = UnsupportedDrmAudioEngine();
   } else if (Platform.isAndroid) {
+    nativeDrmPlayer = NativeDrmPlayer();
     drmEngine = NativeDrmAudioEngine(
       server: emePlayer,
-      player: NativeDrmPlayer(),
+      player: nativeDrmPlayer,
       licensePoster: postLicense,
       certFetcher: licenseClient.fetchCert,
     );
@@ -434,6 +437,20 @@ Future<Widget> initializeFlutifyApp(
     clientToken: () => authService.ensureClientToken(),
   );
 
+  final offlineLicenseProbe = nativeDrmPlayer == null
+      ? null
+      : OfflineLicenseProbe(
+          loadEmeTrack: emeTrackSource.load,
+          emePlayer: emePlayer,
+          nativeDrmPlayer: nativeDrmPlayer,
+          licensePoster: licenseClient.postLicense,
+          certFetcher: licenseClient.fetchCert,
+          stopMainPlayback: audioEngine.stop,
+          probeDirectory: Directory(
+            '${supportDir.path}${Platform.pathSeparator}offline_probe',
+          ),
+        );
+
   bool desktopApiEnabled() => AppPreferences.decode(
     storageService.preferences.preferencesJson,
   ).useDesktopPlayPlayApi;
@@ -503,6 +520,7 @@ Future<Widget> initializeFlutifyApp(
     storageService: storageService,
     audioEngine: audioEngine,
     emePlayer: emePlayer,
+    offlineLicenseProbe: offlineLicenseProbe,
     spotifyApiService: spotifyApiService,
     authService: authService,
     webTokenService: webTokenService,

@@ -49,12 +49,17 @@ class NativeDrmPlayer {
   /// Plays a track: the local loopback HLS playlist + the license/provision
   /// proxy addresses (on track changes the native side reuses the instance
   /// and calls setMediaItem again).
+  ///
+  /// When [offlineKeySetIdBase64] is provided, Media3's
+  /// DefaultDrmSessionManager runs in MODE_PLAYBACK with that saved keySetId
+  /// instead of requesting an online streaming license.
   Future<void> play({
     required String hlsUrl,
     required String licenseUrl,
     required String provisionUrl,
     bool autoplay = true,
     Duration initialPosition = Duration.zero,
+    String? offlineKeySetIdBase64,
   }) async {
     lastError = null;
     debugPrint('[ndrm] play: $hlsUrl');
@@ -65,6 +70,8 @@ class NativeDrmPlayer {
         'provisionUrl': provisionUrl,
         'autoplay': autoplay,
         'positionMs': initialPosition.inMilliseconds,
+        if (offlineKeySetIdBase64 != null && offlineKeySetIdBase64.isNotEmpty)
+          'offlineKeySetIdBase64': offlineKeySetIdBase64,
       });
     } on PlatformException catch (e) {
       if (e.code != widevineMissingCode) rethrow;
@@ -76,6 +83,57 @@ class NativeDrmPlayer {
         cause: e,
       );
     }
+  }
+
+  /// Phase 0 diagnostic probe: requests a Widevine KEY_TYPE_OFFLINE license
+  /// via Media3's OfflineLicenseHelper and returns sanitized diagnostics plus
+  /// the opaque keySetId (base64) for local persistence only.
+  Future<NativeOfflineLicenseResult> acquireOfflineLicense({
+    required String psshBase64,
+    String? encryptionMethod,
+    required String licenseUrl,
+    required String provisionUrl,
+  }) async {
+    final raw = await _method.invokeMapMethod<String, dynamic>(
+      'acquireOfflineLicense',
+      {
+        'psshBase64': psshBase64,
+        if (encryptionMethod != null && encryptionMethod.isNotEmpty)
+          'encryptionMethod': encryptionMethod,
+        'licenseUrl': licenseUrl,
+        'provisionUrl': provisionUrl,
+      },
+    );
+    return NativeOfflineLicenseResult.fromMap(raw ?? const {});
+  }
+
+  /// Phase 0 diagnostic probe: queries remaining license & playback duration
+  /// of a saved offline keySetId without using the network.
+  Future<NativeOfflineLicenseQueryResult> queryOfflineLicense(
+    String keySetIdBase64,
+  ) async {
+    final raw = await _method.invokeMapMethod<String, dynamic>(
+      'queryOfflineLicense',
+      {'keySetIdBase64': keySetIdBase64},
+    );
+    return NativeOfflineLicenseQueryResult.fromMap(raw ?? const {});
+  }
+
+  /// Phase 0 diagnostic probe: releases a saved offline keySetId in MediaDrm.
+  Future<NativeOfflineLicenseReleaseResult> releaseOfflineLicense({
+    required String keySetIdBase64,
+    String? licenseUrl,
+    String? provisionUrl,
+  }) async {
+    final raw = await _method.invokeMapMethod<String, dynamic>(
+      'releaseOfflineLicense',
+      {
+        'keySetIdBase64': keySetIdBase64,
+        if (licenseUrl != null) 'licenseUrl': licenseUrl,
+        if (provisionUrl != null) 'provisionUrl': provisionUrl,
+      },
+    );
+    return NativeOfflineLicenseReleaseResult.fromMap(raw ?? const {});
   }
 
   /// Error code of a native play call refused because the device has no
@@ -163,4 +221,107 @@ class NativeDrmPlayer {
     await _eventSub?.cancel();
     await _safe('dispose');
   }
+}
+
+/// Sanitized result of [NativeDrmPlayer.acquireOfflineLicense].
+/// [toString] never prints [keySetIdBase64].
+class NativeOfflineLicenseResult {
+  final bool ok;
+  final int? relayHttpStatus;
+  final String? keySetIdBase64;
+  final int keySetIdLength;
+  final int? licenseDurationSec;
+  final int? playbackDurationSec;
+  final String? queryError;
+  final String? errorType;
+  final String? errorMessage;
+
+  const NativeOfflineLicenseResult({
+    required this.ok,
+    this.relayHttpStatus,
+    this.keySetIdBase64,
+    this.keySetIdLength = 0,
+    this.licenseDurationSec,
+    this.playbackDurationSec,
+    this.queryError,
+    this.errorType,
+    this.errorMessage,
+  });
+
+  factory NativeOfflineLicenseResult.fromMap(Map<String, dynamic> map) =>
+      NativeOfflineLicenseResult(
+        ok: map['ok'] == true,
+        relayHttpStatus: (map['relayHttpStatus'] as num?)?.toInt(),
+        keySetIdBase64: map['keySetIdBase64'] as String?,
+        keySetIdLength: (map['keySetIdLength'] as num?)?.toInt() ?? 0,
+        licenseDurationSec: (map['licenseDurationSec'] as num?)?.toInt(),
+        playbackDurationSec: (map['playbackDurationSec'] as num?)?.toInt(),
+        queryError: map['queryError'] as String?,
+        errorType: map['errorType'] as String?,
+        errorMessage: map['errorMessage'] as String?,
+      );
+
+  @override
+  String toString() =>
+      'NativeOfflineLicenseResult(ok=$ok, relayHttp=$relayHttpStatus, '
+      'keySetIdLen=$keySetIdLength, licenseDurationSec=$licenseDurationSec, '
+      'playbackDurationSec=$playbackDurationSec, errorType=$errorType)';
+}
+
+/// Sanitized result of [NativeDrmPlayer.queryOfflineLicense].
+class NativeOfflineLicenseQueryResult {
+  final bool ok;
+  final int keySetIdLength;
+  final int? licenseDurationSec;
+  final int? playbackDurationSec;
+  final String? errorType;
+  final String? errorMessage;
+
+  const NativeOfflineLicenseQueryResult({
+    required this.ok,
+    this.keySetIdLength = 0,
+    this.licenseDurationSec,
+    this.playbackDurationSec,
+    this.errorType,
+    this.errorMessage,
+  });
+
+  factory NativeOfflineLicenseQueryResult.fromMap(Map<String, dynamic> map) =>
+      NativeOfflineLicenseQueryResult(
+        ok: map['ok'] == true,
+        keySetIdLength: (map['keySetIdLength'] as num?)?.toInt() ?? 0,
+        licenseDurationSec: (map['licenseDurationSec'] as num?)?.toInt(),
+        playbackDurationSec: (map['playbackDurationSec'] as num?)?.toInt(),
+        errorType: map['errorType'] as String?,
+        errorMessage: map['errorMessage'] as String?,
+      );
+
+  @override
+  String toString() =>
+      'NativeOfflineLicenseQueryResult(ok=$ok, keySetIdLen=$keySetIdLength, '
+      'licenseDurationSec=$licenseDurationSec, '
+      'playbackDurationSec=$playbackDurationSec, errorType=$errorType)';
+}
+
+/// Sanitized result of [NativeDrmPlayer.releaseOfflineLicense].
+class NativeOfflineLicenseReleaseResult {
+  final bool ok;
+  final int keySetIdLength;
+  final String? errorType;
+  final String? errorMessage;
+
+  const NativeOfflineLicenseReleaseResult({
+    required this.ok,
+    this.keySetIdLength = 0,
+    this.errorType,
+    this.errorMessage,
+  });
+
+  factory NativeOfflineLicenseReleaseResult.fromMap(Map<String, dynamic> map) =>
+      NativeOfflineLicenseReleaseResult(
+        ok: map['ok'] == true,
+        keySetIdLength: (map['keySetIdLength'] as num?)?.toInt() ?? 0,
+        errorType: map['errorType'] as String?,
+        errorMessage: map['errorMessage'] as String?,
+      );
 }

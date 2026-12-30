@@ -16,6 +16,7 @@ import '../../../widgets/app_button.dart';
 import '../../../widgets/app_modal.dart';
 import '../../../widgets/flutify_dialog.dart';
 import '../../../widgets/toast/app_toast.dart';
+import '../../../widgets/track_actions/offline_license_probe_dialog.dart';
 import '../widgets/settings_section.dart';
 
 /// About: version, categorized diagnostic logs, Android user-accessible log
@@ -78,6 +79,14 @@ class _AboutSectionState extends State<AboutSection>
           title: l10n.settingsVersion,
           trailing: Text(AppInfo.releaseTag, style: TextStyle(color: muted)),
         ),
+        if (OfflineLicenseProbeDialog.isSavedEntryAvailable(context))
+          SettingsTile(
+            title: 'Widevine Offline Probe (Phase 0)',
+            subtitle:
+                'Test saved offline license playback, seek & remaining duration',
+            trailing: Icon(Icons.science_outlined, color: muted, size: 20),
+            onTap: () => OfflineLicenseProbeDialog.showSaved(context),
+          ),
         if (isAndroid)
           SettingsTile(
             title: isZh ? '日志保存位置（Android）' : 'Log save location (Android)',

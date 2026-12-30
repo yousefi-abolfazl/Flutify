@@ -22,6 +22,7 @@ import 'menu/mobile_menu.dart';
 import 'share/share_sheet.dart';
 import 'sleep_timer/sleep_timer_menu.dart';
 import 'toast/app_toast.dart';
+import 'track_actions/offline_license_probe_dialog.dart';
 import 'track_actions/song_radio.dart';
 import 'track_actions/track_credits_view.dart';
 import 'track_actions/track_download_dialog.dart';
@@ -40,6 +41,7 @@ enum TrackAction {
   album(SingleActivator(LogicalKeyboardKey.keyA), 'A'),
   radio(SingleActivator(LogicalKeyboardKey.keyR), 'R'),
   credits(null, null),
+  offlineProbe(null, null),
   download(null, null),
   share(SingleActivator(LogicalKeyboardKey.keyS), 'S');
 
@@ -122,6 +124,10 @@ class TrackMenu {
           track.album!.id.isNotEmpty &&
           !TrackMenuScope.hidesNavigation(context),
     TrackAction.share => ShareTarget.track(track).isShareable,
+    TrackAction.offlineProbe => OfflineLicenseProbeDialog.isAvailable(
+      context,
+      track,
+    ),
     TrackAction.download => TrackDownloadDialog.isAvailable(context, track),
     TrackAction.sleepTimer => context.read<SleepTimerProvider?>() != null,
     _ => true,
@@ -192,6 +198,12 @@ class TrackMenu {
       if (has(TrackAction.album))
         item(TrackAction.album, Icons.album_outlined, l10n.trackGoToAlbum),
       item(TrackAction.credits, Icons.groups_outlined, l10n.trackViewCredits),
+      if (has(TrackAction.offlineProbe))
+        item(
+          TrackAction.offlineProbe,
+          Icons.science_outlined,
+          'Widevine Offline Probe (Phase 0)',
+        ),
       if (has(TrackAction.download))
         item(
           TrackAction.download,
@@ -363,6 +375,12 @@ class TrackMenu {
         Icons.info_outline_rounded,
         l10n.trackViewCredits,
       ),
+      if (has(TrackAction.offlineProbe))
+        MobileMenu.item(
+          TrackAction.offlineProbe,
+          Icons.science_outlined,
+          'Widevine Offline Probe (Phase 0)',
+        ),
       if (has(TrackAction.download))
         MobileMenu.item(
           TrackAction.download,
@@ -476,6 +494,12 @@ class TrackMenu {
           Icons.info_outline_rounded,
           l10n.trackViewCredits,
         ),
+        if (has(TrackAction.offlineProbe))
+          MobileMenu.item(
+            TrackAction.offlineProbe,
+            Icons.science_outlined,
+            'Widevine Offline Probe (Phase 0)',
+          ),
         if (has(TrackAction.download))
           MobileMenu.item(
             TrackAction.download,
@@ -589,6 +613,8 @@ class TrackMenu {
         await SongRadio.open(context, track);
       case TrackAction.credits:
         await TrackCreditsView.show(context, track);
+      case TrackAction.offlineProbe:
+        await OfflineLicenseProbeDialog.showForTrack(context, track);
       case TrackAction.download:
         await TrackDownloadDialog.show(context, track);
       case TrackAction.share:

@@ -23,6 +23,7 @@ import '../services/auth/web_token_service.dart';
 import '../services/backup/playlist_backup_service.dart';
 import '../services/cache/cache_location.dart';
 import '../services/eme/eme_player.dart';
+import '../services/eme/offline_license_probe.dart';
 import '../services/lyric_bridge/lyric_metadata_controls.dart';
 import '../services/lyrics/amll_ttml_source.dart';
 import '../services/lyrics/lrclib_lyrics_source.dart';
@@ -71,6 +72,10 @@ class FlutifyApp extends StatelessWidget {
 
   /// EME player (a headless web view; not part of the widget tree).
   final EmePlayer emePlayer;
+
+  /// Temporary Phase 0 diagnostic Widevine offline license probe (Android only).
+  final OfflineLicenseProbe? offlineLicenseProbe;
+
   final SpotifyApiService spotifyApiService;
 
   /// Login5 authentication. When null, a default instance is created from
@@ -166,6 +171,7 @@ class FlutifyApp extends StatelessWidget {
     required this.storageService,
     required this.audioEngine,
     required this.emePlayer,
+    this.offlineLicenseProbe,
     required this.spotifyApiService,
     this.authService,
     this.webTokenService,
@@ -297,6 +303,7 @@ class FlutifyApp extends StatelessWidget {
     ListenableProvider<UpdateService?>.value(value: updateService),
     Provider<AudioEngine>.value(value: audioEngine),
     Provider<EmePlayer>.value(value: emePlayer),
+    Provider<OfflineLicenseProbe?>.value(value: offlineLicenseProbe),
     Provider<SpotifyApiService>.value(value: spotifyApiService),
     if (webTokenService != null)
       Provider<WebTokenService>.value(value: webTokenService!),

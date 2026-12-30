@@ -16,6 +16,7 @@ import 'create_playlist_dialog.dart';
 import 'share/share_sheet.dart';
 import 'sleep_timer/sleep_timer_menu.dart';
 import 'toast/app_toast.dart';
+import 'track_actions/offline_license_probe_dialog.dart';
 import 'track_actions/song_radio.dart';
 import 'track_actions/track_credits_view.dart';
 import 'track_actions/track_download_dialog.dart';
@@ -154,6 +155,17 @@ class TrackOptionsSheet extends StatelessWidget {
                 }
               },
             ),
+            if (OfflineLicenseProbeDialog.isAvailable(hostContext, track))
+              ListTile(
+                leading: const Icon(Icons.science_outlined),
+                title: const Text('Widevine Offline Probe (Phase 0)'),
+                onTap: () {
+                  Navigator.pop(context);
+                  if (hostContext.mounted) {
+                    OfflineLicenseProbeDialog.showForTrack(hostContext, track);
+                  }
+                },
+              ),
             if (TrackDownloadDialog.isAvailable(hostContext, track))
               ListTile(
                 leading: const Icon(Icons.download_rounded),

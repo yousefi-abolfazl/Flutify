@@ -7,8 +7,10 @@ import android.media.MediaDrm
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.util.Base64
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.DrmInitData
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
@@ -22,12 +24,16 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.drm.DefaultDrmSessionManager
+import androidx.media3.exoplayer.drm.DrmSession
+import androidx.media3.exoplayer.drm.DrmSessionEventListener
 import androidx.media3.exoplayer.drm.ExoMediaDrm
 import androidx.media3.exoplayer.drm.FrameworkMediaDrm
 import androidx.media3.exoplayer.drm.MediaDrmCallback
+import androidx.media3.exoplayer.drm.OfflineLicenseHelper
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.source.LoadEventInfo
 import androidx.media3.exoplayer.source.MediaLoadData
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.util.EventLogger
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.BinaryMessenger
@@ -109,8 +115,50 @@ class NativeDrmPlugin(
                     }
                     val autoplay = call.argument<Boolean>("autoplay") ?: true
                     val positionMs = call.argument<Number>("positionMs")?.toLong() ?: 0L
-                    play(hlsUrl, licenseUrl, provisionUrl, autoplay, positionMs)
+                    val offlineKeySetIdBase64 = call.argument<String>("offlineKeySetIdBase64")
+                    play(hlsUrl, licenseUrl, provisionUrl, autoplay, positionMs, offlineKeySetIdBase64)
                     result.success(null)
+                }
+                "acquireOfflineLicense" -> {
+                    val psshBase64 = call.argument<String>("psshBase64")
+                    val encryptionMethod = call.argument<String>("encryptionMethod")
+                    val licenseUrl = call.argument<String>("licenseUrl")
+                    val provisionUrl = call.argument<String>("provisionUrl")
+                    if (psshBase64.isNullOrEmpty() || licenseUrl.isNullOrEmpty() || provisionUrl.isNullOrEmpty()) {
+                        result.error("ndrm_args", "acquireOfflineLicense requires psshBase64 / licenseUrl / provisionUrl", null)
+                        return
+                    }
+                    if (!widevineSupported) {
+                        result.error(WIDEVINE_MISSING, "Widevine is not available on this device", null)
+                        return
+                    }
+                    acquireOfflineLicense(psshBase64, encryptionMethod, licenseUrl, provisionUrl, result)
+                }
+                "queryOfflineLicense" -> {
+                    val keySetIdBase64 = call.argument<String>("keySetIdBase64")
+                    if (keySetIdBase64.isNullOrEmpty()) {
+                        result.error("ndrm_args", "queryOfflineLicense requires keySetIdBase64", null)
+                        return
+                    }
+                    if (!widevineSupported) {
+                        result.error(WIDEVINE_MISSING, "Widevine is not available on this device", null)
+                        return
+                    }
+                    queryOfflineLicense(keySetIdBase64, result)
+                }
+                "releaseOfflineLicense" -> {
+                    val keySetIdBase64 = call.argument<String>("keySetIdBase64")
+                    val licenseUrl = call.argument<String>("licenseUrl").orEmpty()
+                    val provisionUrl = call.argument<String>("provisionUrl").orEmpty()
+                    if (keySetIdBase64.isNullOrEmpty()) {
+                        result.error("ndrm_args", "releaseOfflineLicense requires keySetIdBase64", null)
+                        return
+                    }
+                    if (!widevineSupported) {
+                        result.error(WIDEVINE_MISSING, "Widevine is not available on this device", null)
+                        return
+                    }
+                    releaseOfflineLicense(keySetIdBase64, licenseUrl, provisionUrl, result)
                 }
                 "pause" -> { player?.pause(); result.success(null) }
                 "resume" -> { player?.play(); result.success(null) }
@@ -148,8 +196,17 @@ class NativeDrmPlugin(
     /// is detected from HLS EXT-X-KEY.
     /// Track changes reuse the same instance (stop + clearMediaItems, then
     /// setMediaItem again).
-    private fun play(hlsUrl: String, licenseUrl: String, provisionUrl: String,
-                     autoplay: Boolean, positionMs: Long) {
+    private fun play(
+        hlsUrl: String,
+        licenseUrl: String,
+        provisionUrl: String,
+        autoplay: Boolean,
+        positionMs: Long,
+        offlineKeySetIdBase64: String? = null,
+    ) {
+        val offlineKeySetId = offlineKeySetIdBase64
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { Base64.decode(it, Base64.DEFAULT) }
         val p = ensurePlayer()
         drmCallback.licenseUrl = licenseUrl
         drmCallback.provisionUrl = provisionUrl
@@ -157,14 +214,278 @@ class NativeDrmPlugin(
         p.clearMediaItems()
         diagnostics.onNewTrack()
         sendLog(describeAudioOutput())
-        val item = MediaItem.Builder()
+        if (offlineKeySetId != null) {
+            sendLog("widevine-offline-probe playback: restoring offline keySetIdLen=${offlineKeySetId.size}")
+        }
+        val itemBuilder = MediaItem.Builder()
             .setUri(hlsUrl)
             .setMimeType(MimeTypes.APPLICATION_M3U8)
-            .build()
+        if (offlineKeySetId != null) {
+            itemBuilder.setTag(offlineKeySetId)
+        }
+        val item = itemBuilder.build()
         // Set the intent before prepare: a revoked transfer must never briefly play.
         p.playWhenReady = autoplay
         p.setMediaItem(item, positionMs.coerceAtLeast(0L))
         p.prepare()
+    }
+
+    // ---- Phase 0 diagnostic offline license probe ----
+
+    private fun acquireOfflineLicense(
+        psshBase64: String,
+        encryptionMethod: String?,
+        licenseUrl: String,
+        provisionUrl: String,
+        result: MethodChannel.Result,
+    ) {
+        val psshBytes = try {
+            Base64.decode(psshBase64, Base64.DEFAULT)
+        } catch (_: IllegalArgumentException) {
+            result.error("ndrm_args", "invalid psshBase64", null)
+            return
+        }
+        if (psshBytes.isEmpty()) {
+            result.error("ndrm_args", "empty pssh bytes", null)
+            return
+        }
+        val schemeType = when (encryptionMethod) {
+            "SAMPLE-AES-CENC", "SAMPLE-AES-CTR", null, "" -> C.CENC_TYPE_cenc
+            else -> C.CENC_TYPE_cbcs
+        }
+        Thread({
+            val probeCallback = RelayDrmCallback(includeErrorBody = false).apply {
+                this.licenseUrl = licenseUrl
+                this.provisionUrl = provisionUrl
+            }
+            val manager = DefaultDrmSessionManager.Builder()
+                .setUuidAndExoMediaDrmProvider(C.WIDEVINE_UUID, FrameworkMediaDrm.DEFAULT_PROVIDER)
+                .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(0))
+                .setSessionKeepaliveMs(C.TIME_UNSET)
+                .build(probeCallback)
+            val helper = OfflineLicenseHelper(manager, DrmSessionEventListener.EventDispatcher())
+            val payload: Map<String, Any?> = try {
+                val format = Format.Builder()
+                    .setSampleMimeType(MimeTypes.AUDIO_AAC)
+                    .setDrmInitData(
+                        DrmInitData(
+                            schemeType,
+                            DrmInitData.SchemeData(C.WIDEVINE_UUID, MimeTypes.VIDEO_MP4, psshBytes),
+                        ),
+                    )
+                    .build()
+                val keySetId: ByteArray? = try {
+                    helper.downloadLicense(format)
+                } catch (_: NullPointerException) {
+                    // Media3's OfflineLicenseHelper throws NPE via checkNotNull when
+                    // MediaDrm.provideKeyResponse returned null/empty keySetId for a
+                    // non-persistent license on HTTP 200.
+                    null
+                }
+                val relayHttp = probeCallback.lastHttpStatus
+                if (keySetId == null || keySetId.isEmpty()) {
+                    sendLog(
+                        "widevine-offline-probe acquire: ok=false relayHttp=${relayHttp ?: -1} " +
+                            "keySetIdLen=0 licenseDurationSec=-1 playbackDurationSec=-1 " +
+                            "error=NonPersistentLicense",
+                    )
+                    mapOf(
+                        "ok" to false,
+                        "relayHttpStatus" to relayHttp,
+                        "keySetIdLength" to 0,
+                        "errorType" to "NonPersistentLicense",
+                        "errorMessage" to "No persistent keySetId returned by MediaDrm",
+                    )
+                } else {
+                    var licenseDurationSec: Long? = null
+                    var playbackDurationSec: Long? = null
+                    var queryError: String? = null
+                    try {
+                        val durations = helper.getLicenseDurationRemainingSec(keySetId)
+                        licenseDurationSec = durations.first
+                        playbackDurationSec = durations.second
+                    } catch (qe: Exception) {
+                        val (qType, qMsg) = sanitizeDrmError(qe)
+                        queryError = "$qType ($qMsg)"
+                    }
+                    sendLog(
+                        "widevine-offline-probe acquire: ok=true relayHttp=${relayHttp ?: -1} " +
+                            "keySetIdLen=${keySetId.size} " +
+                            "licenseDurationSec=${licenseDurationSec ?: -1} " +
+                            "playbackDurationSec=${playbackDurationSec ?: -1}" +
+                            (queryError?.let { " queryError=$it" } ?: ""),
+                    )
+                    mapOf(
+                        "ok" to true,
+                        "relayHttpStatus" to relayHttp,
+                        "keySetIdBase64" to Base64.encodeToString(keySetId, Base64.NO_WRAP),
+                        "keySetIdLength" to keySetId.size,
+                        "licenseDurationSec" to licenseDurationSec,
+                        "playbackDurationSec" to playbackDurationSec,
+                        "queryError" to queryError,
+                    )
+                }
+            } catch (e: Exception) {
+                val relayHttp = probeCallback.lastHttpStatus
+                val (errType, errMsg) = sanitizeDrmError(e)
+                sendLog(
+                    "widevine-offline-probe acquire: ok=false relayHttp=${relayHttp ?: -1} " +
+                        "keySetIdLen=0 licenseDurationSec=-1 playbackDurationSec=-1 " +
+                        "error=$errType ($errMsg)",
+                )
+                mapOf(
+                    "ok" to false,
+                    "relayHttpStatus" to relayHttp,
+                    "keySetIdLength" to 0,
+                    "errorType" to errType,
+                    "errorMessage" to errMsg,
+                )
+            } finally {
+                helper.release()
+            }
+            handler.post { result.success(payload) }
+        }, "flutify-offline-acquire").start()
+    }
+
+    private fun queryOfflineLicense(
+        keySetIdBase64: String,
+        result: MethodChannel.Result,
+    ) {
+        val keySetId = try {
+            Base64.decode(keySetIdBase64, Base64.DEFAULT)
+        } catch (_: IllegalArgumentException) {
+            result.error("ndrm_args", "invalid keySetIdBase64", null)
+            return
+        }
+        if (keySetId.isEmpty()) {
+            result.error("ndrm_args", "empty keySetId", null)
+            return
+        }
+        Thread({
+            val manager = DefaultDrmSessionManager.Builder()
+                .setUuidAndExoMediaDrmProvider(C.WIDEVINE_UUID, FrameworkMediaDrm.DEFAULT_PROVIDER)
+                .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(0))
+                .setSessionKeepaliveMs(C.TIME_UNSET)
+                .build(NoNetworkDrmCallback())
+            val helper = OfflineLicenseHelper(manager, DrmSessionEventListener.EventDispatcher())
+            val payload: Map<String, Any?> = try {
+                val durations = helper.getLicenseDurationRemainingSec(keySetId)
+                sendLog(
+                    "widevine-offline-probe query: ok=true keySetIdLen=${keySetId.size} " +
+                        "licenseDurationSec=${durations.first} playbackDurationSec=${durations.second}",
+                )
+                mapOf(
+                    "ok" to true,
+                    "keySetIdLength" to keySetId.size,
+                    "licenseDurationSec" to durations.first,
+                    "playbackDurationSec" to durations.second,
+                )
+            } catch (e: Exception) {
+                val (errType, errMsg) = sanitizeDrmError(e)
+                sendLog(
+                    "widevine-offline-probe query: ok=false keySetIdLen=${keySetId.size} " +
+                        "error=$errType ($errMsg)",
+                )
+                mapOf(
+                    "ok" to false,
+                    "keySetIdLength" to keySetId.size,
+                    "errorType" to errType,
+                    "errorMessage" to errMsg,
+                )
+            } finally {
+                helper.release()
+            }
+            handler.post { result.success(payload) }
+        }, "flutify-offline-query").start()
+    }
+
+    private fun releaseOfflineLicense(
+        keySetIdBase64: String,
+        licenseUrl: String,
+        provisionUrl: String,
+        result: MethodChannel.Result,
+    ) {
+        val keySetId = try {
+            Base64.decode(keySetIdBase64, Base64.DEFAULT)
+        } catch (_: IllegalArgumentException) {
+            result.error("ndrm_args", "invalid keySetIdBase64", null)
+            return
+        }
+        if (keySetId.isEmpty()) {
+            result.error("ndrm_args", "empty keySetId", null)
+            return
+        }
+        Thread({
+            val callback: MediaDrmCallback = if (licenseUrl.isNotEmpty() && provisionUrl.isNotEmpty()) {
+                RelayDrmCallback(includeErrorBody = false).apply {
+                    this.licenseUrl = licenseUrl
+                    this.provisionUrl = provisionUrl
+                }
+            } else {
+                NoNetworkDrmCallback()
+            }
+            val manager = DefaultDrmSessionManager.Builder()
+                .setUuidAndExoMediaDrmProvider(C.WIDEVINE_UUID, FrameworkMediaDrm.DEFAULT_PROVIDER)
+                .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(0))
+                .setSessionKeepaliveMs(C.TIME_UNSET)
+                .build(callback)
+            val helper = OfflineLicenseHelper(manager, DrmSessionEventListener.EventDispatcher())
+            val payload: Map<String, Any?> = try {
+                helper.releaseLicense(keySetId)
+                sendLog("widevine-offline-probe release: ok=true keySetIdLen=${keySetId.size}")
+                mapOf(
+                    "ok" to true,
+                    "keySetIdLength" to keySetId.size,
+                )
+            } catch (e: Exception) {
+                val (errType, errMsg) = sanitizeDrmError(e)
+                sendLog(
+                    "widevine-offline-probe release: ok=false keySetIdLen=${keySetId.size} " +
+                        "error=$errType ($errMsg)",
+                )
+                mapOf(
+                    "ok" to false,
+                    "keySetIdLength" to keySetId.size,
+                    "errorType" to errType,
+                    "errorMessage" to errMsg,
+                )
+            } finally {
+                helper.release()
+            }
+            handler.post { result.success(payload) }
+        }, "flutify-offline-release").start()
+    }
+
+    /// Extracts only exception class names, numeric DRM/HTTP error codes, and
+    /// MediaDrm diagnostic codes — never raw HTTP bodies, headers, URLs, keys,
+    /// or tokens.
+    private fun sanitizeDrmError(e: Throwable): Pair<String, String> {
+        val chain = mutableListOf<String>()
+        var primaryType = e.javaClass.simpleName.ifEmpty { "Exception" }
+        var cur: Throwable? = e
+        var depth = 0
+        while (cur != null && depth < 5) {
+            val cls = cur.javaClass.simpleName.ifEmpty { "Throwable" }
+            val detail = when (cur) {
+                is DrmSession.DrmSessionException -> "$cls(code=${cur.errorCode})"
+                is MediaDrm.MediaDrmStateException -> "$cls(${cur.diagnosticInfo})"
+                is RelayHttpException -> "RelayHttp(status=${cur.statusCode})"
+                else -> cls
+            }
+            if (cur is MediaDrm.MediaDrmStateException ||
+                cur is android.media.DeniedByServerException ||
+                cur is android.media.NotProvisionedException ||
+                cur is android.media.ResourceBusyException ||
+                cur is android.media.UnsupportedSchemeException ||
+                cur is RelayHttpException
+            ) {
+                primaryType = cls
+            }
+            chain += detail
+            cur = cur.cause
+            depth += 1
+        }
+        return primaryType to chain.joinToString(" <- ")
     }
 
     /// Whether the system has a Widevine CDM at all (some car head units and
@@ -203,7 +524,24 @@ class NativeDrmPlugin(
         val p = ExoPlayer.Builder(appContext, renderers)
             .setMediaSourceFactory(
                 HlsMediaSource.Factory(DefaultHttpDataSource.Factory())
-                    .setDrmSessionManagerProvider { drmManager }
+                    .setDrmSessionManagerProvider { mediaItem ->
+                        val offlineKeySetId = mediaItem.localConfiguration?.tag as? ByteArray
+                        if (offlineKeySetId != null) {
+                            DefaultDrmSessionManager.Builder()
+                                .setUuidAndExoMediaDrmProvider(
+                                    C.WIDEVINE_UUID,
+                                    FrameworkMediaDrm.DEFAULT_PROVIDER,
+                                )
+                                .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(0))
+                                .setSessionKeepaliveMs(C.TIME_UNSET)
+                                .build(drmCallback)
+                                .apply {
+                                    setMode(DefaultDrmSessionManager.MODE_PLAYBACK, offlineKeySetId)
+                                }
+                        } else {
+                            drmManager
+                        }
+                    }
             )
             // USAGE_MEDIA lets the system manage audio focus; audio-only
             // playback, so no screen wake lock
@@ -224,16 +562,31 @@ class NativeDrmPlugin(
         return p
     }
 
+    private class RelayHttpException(val statusCode: Int) : IOException("DRM relay HTTP $statusCode")
+
+    private class NoNetworkDrmCallback : MediaDrmCallback {
+        override fun executeKeyRequest(uuid: UUID, request: ExoMediaDrm.KeyRequest): MediaDrmCallback.Response {
+            throw IOException("Network license request blocked during offline query")
+        }
+
+        override fun executeProvisionRequest(uuid: UUID, request: ExoMediaDrm.ProvisionRequest): MediaDrmCallback.Response {
+            throw IOException("Network provision request blocked during offline query")
+        }
+    }
+
     /// DRM callback: license / provisioning requests are POSTed to the Dart
     /// loopback proxy (HttpURLConnection, synchronous and blocking; MediaDrm
     /// calls these methods on a worker thread, so no thread hop is needed; the
     /// Dart side follows the app's proxy policy for outbound requests).
-    private class RelayDrmCallback : MediaDrmCallback {
+    private class RelayDrmCallback(
+        private val includeErrorBody: Boolean = true,
+    ) : MediaDrmCallback {
         var licenseUrl: String = ""
         var provisionUrl: String = ""
+        @Volatile var lastHttpStatus: Int? = null
 
         override fun executeKeyRequest(uuid: UUID, request: ExoMediaDrm.KeyRequest): MediaDrmCallback.Response {
-            return MediaDrmCallback.Response(post(licenseUrl, request.data))
+            return MediaDrmCallback.Response(post(licenseUrl, request.data, recordStatus = true))
         }
 
         override fun executeProvisionRequest(uuid: UUID, request: ExoMediaDrm.ProvisionRequest): MediaDrmCallback.Response {
@@ -250,12 +603,15 @@ class NativeDrmPlugin(
                 // address + signedRequest
                 "$licenseUrl?signedRequest=$dataString"
             }
-            return MediaDrmCallback.Response(post(provisionUrl + "?target=" + URLEncoder.encode(target, "UTF-8"), ByteArray(0)))
+            return MediaDrmCallback.Response(
+                post(provisionUrl + "?target=" + URLEncoder.encode(target, "UTF-8"), ByteArray(0), recordStatus = false)
+            )
         }
 
         /// POSTs the body as is and returns the full response; non-2xx throws
-        /// an exception carrying the status code and error body (first 200B)
-        private fun post(url: String, body: ByteArray): ByteArray {
+        /// an exception carrying the status code (and error body only when
+        /// includeErrorBody is true).
+        private fun post(url: String, body: ByteArray, recordStatus: Boolean): ByteArray {
             val conn = (URL(url).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 15000
                 // The proxy holds a rate-limited license request for up to
@@ -269,8 +625,14 @@ class NativeDrmPlugin(
             try {
                 conn.outputStream.use { it.write(body) }
                 val code = conn.responseCode
+                if (recordStatus) {
+                    lastHttpStatus = code
+                }
                 if (code in 200..299) {
                     return conn.inputStream.use { it.readBytes() }
+                }
+                if (!includeErrorBody) {
+                    throw RelayHttpException(code)
                 }
                 val errBytes = runCatching { conn.errorStream?.use { it.readBytes() } }.getOrNull()
                 val errText = errBytes?.let { String(it, 0, minOf(it.size, 200)) }.orEmpty()
@@ -376,6 +738,9 @@ class NativeDrmPlugin(
 
         override fun onDrmKeysLoaded(eventTime: AnalyticsListener.EventTime) =
             sendLog("drm keys loaded")
+
+        override fun onDrmKeysRestored(eventTime: AnalyticsListener.EventTime) =
+            sendLog("drm keys restored (offline)")
 
         override fun onDrmSessionManagerError(eventTime: AnalyticsListener.EventTime, error: Exception) =
             sendLog("drm error: ${describe(error)}")

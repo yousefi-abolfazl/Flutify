@@ -1,0 +1,140 @@
+# Temporary workflow for Phase 0 Widevine offline license probe verification.
+# Runs only on the disposable fork branch `test/offline-license-probe`.
+name: Test Offline Probe APK (Phase 0)
+
+on:
+  push:
+    branches: ['test/offline-license-probe']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: offline-probe-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FLUTTER_VERSION: '3.44.0'
+
+jobs:
+  test-and-build-arm64:
+    name: Test & Build Android APK (arm64-v8a)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      ORG_GRADLE_PROJECT_org.gradle.caching: 'true'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: android-rust
+          workspaces: |
+            rust/flutify_core -> build/rust_lib_flutify/build
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/sccache
+          key: android-sccache-${{ hashFiles('rust/flutify_core/Cargo.lock', 'rust/flutify_core/src/**') }}
+          restore-keys: |
+            android-sccache-
+
+      - name: Set up sccache
+        id: sccache
+        continue-on-error: true
+        uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: Use sccache for Rust & CMake
+        if: steps.sccache.outcome == 'success'
+        shell: bash
+        run: |
+          echo "SCCACHE_DIR=$RUNNER_TEMP/sccache" >> "$GITHUB_ENV"
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          echo "CMAKE_C_COMPILER_LAUNCHER=sccache" >> "$GITHUB_ENV"
+          echo "CMAKE_CXX_COMPILER_LAUNCHER=sccache" >> "$GITHUB_ENV"
+
+      - name: Fetch Flutter dependencies
+        run: flutter pub get
+
+      - name: Analyze touched Dart files
+        run: |
+          flutter analyze \
+            lib/services/eme/native_drm_player.dart \
+            lib/services/eme/offline_license_probe.dart \
+            lib/ui/widgets/track_actions/offline_license_probe_dialog.dart \
+            lib/bootstrap/app_bootstrap.dart \
+            lib/app/flutify_app.dart \
+            lib/ui/widgets/track_options_sheet.dart \
+            lib/ui/widgets/track_menu.dart \
+            lib/ui/screens/settings/sections/about_section.dart \
+            test/offline_license_probe_test.dart
+
+      - name: Run relevant Flutter unit & widget tests
+        run: |
+          flutter test \
+            test/offline_license_probe_test.dart \
+            test/native_drm_audio_engine_test.dart \
+            test/eme_audio_cache_test.dart \
+            test/eme_lazy_start_test.dart \
+            test/eme_prefetch_test.dart \
+            test/eme \
+            test/ui/track_menu_mobile_test.dart \
+            test/ui/album_artwork_page_test.dart \
+            test/ui/settings_more_test.dart
+
+      - name: Patch flutter_inappwebview_android for AGP 9
+        run: |
+          root=$(grep -o '"rootUri": *"file://[^"]*flutter_inappwebview_android-[^"]*"' .dart_tool/package_config.json \
+            | sed -E 's/.*"file:\/\/([^"]*)"/\1/')
+          sed -i "s/proguard-android.txt/proguard-android-optimize.txt/g" "$root/android/build.gradle"
+          grep -n "proguard" "$root/android/build.gradle"
+
+      - name: Create temporary self-test signing key
+        run: |
+          bash tool/create_self_test_android_key.sh
+          echo "ANDROID_BUILD_NUMBER=1" >> "$GITHUB_ENV"
+
+      - name: Build Android arm64-v8a APK
+        run: |
+          flutter build apk --release \
+            --target-platform android-arm64 \
+            --build-name="0.19.0-offlineprobe" \
+            --build-number="$ANDROID_BUILD_NUMBER" \
+            --dart-define=FLUTIFY_RELEASE_TAG="v0.19.0-offlineprobe"
+
+      - name: Verify arm64-v8a APK and prepare artifact
+        run: |
+          set -euo pipefail
+          src="build/app/outputs/flutter-apk/app-release.apk"
+          dst="build/app/outputs/flutter-apk/Flutify-offline-probe-phase0-android-arm64-v8a.apk"
+          test -f "$src"
+          unzip -l "$src" | grep -E "lib/arm64-v8a/.*\.so"
+          cp "$src" "$dst"
+          ls -lh "$dst"
+          sha256sum "$dst"
+
+      - name: Remove temporary signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/flutify-self-test.p12"
+
+      - name: Upload arm64-v8a APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: flutify-offline-probe-arm64-apk
+          path: build/app/outputs/flutter-apk/Flutify-offline-probe-phase0-android-arm64-v8a.apk
+          retention-days: 7
